@@ -57,6 +57,19 @@ export const SessionTabs: Mithril.Component = {
 
 /** SessionTab is one tab in the strip: the tab plus its close control. Closing
  * logs a character out or drops an unconnected tab. */
+/** sessionStateLabel names a tab's F-Chat state for its tooltip. The strip
+ * shows the rare states (disconnected/connecting) and keeps "live" quiet. */
+function sessionStateLabel(state: string): string {
+	switch (state) {
+		case "disconnected":
+			return "disconnected";
+		case "live":
+			return "connected";
+		default:
+			return "connecting";
+	}
+}
+
 interface SessionTabAttrs {
 	tab: Tab;
 	active: boolean;
@@ -76,12 +89,20 @@ const SessionTab: Mithril.Component<SessionTabAttrs> = {
 		// strip quiet.
 		const severity = name !== null ? sessionSeverity(store, name) : "none";
 		const showBadge = severity === "elevated";
+		// The button carries the per-character F-Chat state as a class; elevated
+		// traffic keeps the only dot. The top bar's dot is the core<->UI socket, a
+		// different signal.
+		const state = session?.state ?? "connecting";
 		return m("span.session-tab-wrap", [
 			m(
 				"button.session-tab",
 				{
-					class: attrs.active ? "is-active" : "",
+					class: (attrs.active ? "is-active" : "") + (name !== null ? ` is-${state}` : ""),
 					type: "button",
+					title:
+						name !== null
+							? `${name} — ${sessionStateLabel(state)}`
+							: "New session",
 					onclick: () => {
 						view.settingsOpen = false;
 						view.activeTab = tab.id;
@@ -89,9 +110,6 @@ const SessionTab: Mithril.Component<SessionTabAttrs> = {
 				},
 				name !== null
 					? [
-							m("span.session-dot", {
-								class: `is-${session?.state ?? "connecting"}`,
-							}),
 							m("span.session-name", name),
 							showBadge
 								? m("span.unread-badge.is-severe", {

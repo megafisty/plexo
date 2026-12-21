@@ -128,8 +128,11 @@ Chatspace
 └── toast host
 ```
 
-A disconnected session is shown by its tab's state dot (a per-session reconnect
-control on the tab is open work — [TODO.md](../TODO.md)). Recovering the core↔UI
+A disconnected session is shown by its tab's danger-tinted background and
+coloured name (a per-session reconnect control on the tab is open work —
+[TODO.md](../TODO.md)). The tab strip reserves its dot for elevated unread
+traffic, so the rare F-Chat states (disconnected/connecting) are carried by the
+tint and the tab's tooltip instead of a second dot. Recovering the core↔UI
 socket itself is a page reload — the top bar shows `Disconnected — refresh` —
 not a reconnect command.
 

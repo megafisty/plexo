@@ -477,7 +477,11 @@ button:focus {
 	border: var(--border-size-1) solid transparent;
 	border-radius: var(--plexo-radius-sm);
 	cursor: pointer;
-	transition: border-color 120ms var(--ease-3);
+	transition:
+		border-color 120ms var(--ease-3),
+		background 120ms var(--ease-3),
+		color 120ms var(--ease-3),
+		box-shadow 120ms var(--ease-3);
 }
 
 .session-tab:hover {
@@ -489,6 +493,28 @@ button:focus {
 	background: var(--plexo-surface-sunken);
 	border-color: var(--plexo-border);
 	box-shadow: inset 0 -2px 0 var(--plexo-accent);
+}
+
+/* A character's F-Chat state is the rare signal, so the tab carries it as a
+   tint rather than a dot: elevated traffic keeps the only dot
+   (unread-badge.is-severe, below). A dropped upstream session gets the danger
+   surface; connecting is transient and only tints the name. Both cases also
+   set the tooltip, so the state is never colour-alone. */
+.session-tab.is-disconnected {
+	color: var(--plexo-fg);
+	background: var(--plexo-danger-surface);
+}
+
+.session-tab.is-disconnected .session-name {
+	color: var(--plexo-danger);
+}
+
+.session-tab.is-disconnected.is-active {
+	box-shadow: inset 0 -2px 0 var(--plexo-danger);
+}
+
+.session-tab.is-connecting .session-name {
+	color: var(--plexo-accent);
 }
 
 /* An unread/elevated badge on a session tab: the same dot as the sidebar, held
