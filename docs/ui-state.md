@@ -46,7 +46,13 @@ type Store = {
   warpmarksRev: number       // bumps on a mark-list change (kept separate
                              //   from conversationsRev/unreadRev)
   conversationsRev: number   // bumps on set/title change
+  conversationsRevBySession: Record<SessionId, number>  // narrow per-session
+                             //   revision for sidebar/tab caches
   unreadRev: number          // bumps on any unread/highlight change
+  unreadRevBySession: Record<SessionId, number>  // narrow revision for
+                             //   session-tab severity and sidebar rows
+  listeners: Set<StoreListener>  // fine-grained presence/typing events
+                             //   (store/events.ts); never schedule a redraw
 }
 // entries[session][key] === undefined means "not loaded", not "empty".
 // The revisions let views memoize built vnodes (see render.ts), so an unrelated
@@ -270,30 +276,38 @@ Unread and highlight are never persisted and never cross back to the core.
   `hasOlder`/`hasNewer`, `liveSeq` = live-edge high-water). The cap trims the
   edge *opposite* the viewport: pinned to the bottom drops the oldest and
   raises `hasOlder`; scrolled up drops the newest, so a busy channel cannot
-  evict the history being read. `loadOlder`/`loadNewer` merge a history page
-  and re-trim; `MessageList` owns scroll/pinning (the decisions live in
+  evict the history being read. Live inserts maintain the bounds incrementally
+  rather than rescanning the window; empty windows never set `hasNewer`.
+  `loadOlder`/`loadNewer` merge a history page and re-trim; `loadNewer` reports
+  whether it actually changed the window so the caller only redraws on a real
+  merge. `MessageList` owns scroll/pinning (the decisions live in
   `messages/timelineScroll.ts`) and re-fills newer silently when the view
   returns to the bottom.
-- **Interest/materialization**: switching away downgrades interest to `summary`
-  so the core stops streaming bodies, but keeps the window (bounded per session
-  by `windowLru`). Switching back sends the retained window's `newestSeq` as
-  `since`, and the core returns a delta view with only the entries that arrived
-  while away; merge it into the retained window, preserving older history and
-  the cursor. A conversation with no retained window (a first visit, or one
-  evicted by the LRU) asks for a full newest window. The core buffers live full
-  events while in flight; the client buffers nothing. A conversation selected by
-  the snapshot's auto-select never passed through `activateConv`, so the session
-  view calls `ensureActiveInterest` (`store/interest.ts`) during render; the
-  conversation's `interestAsked` flag makes that a no-op after the first request
-  until the window materializes or the conversation is released, so a
-  redraw-heavy pane does not re-ask the core every frame.
+- **Interest/materialization**: only the active session tab's selected
+  conversation holds `full` interest. Switching conversations, or hiding a
+  session tab, downgrades to `summary` so the core stops streaming bodies (and
+  typing) while keeping the window (bounded per session by `windowLru`).
+  Selecting the hidden tab or conversation re-asserts `full`, sending the
+  retained window's `newestSeq` as `since`; the core returns a delta view with
+  only the entries that arrived while away; merge it into the retained window,
+  preserving older history and the cursor. A conversation with no retained
+  window (a first visit, or one evicted by the LRU) asks for a full newest
+  window. The core buffers live full events while in flight; the client buffers
+  nothing. A conversation selected by the snapshot's auto-select never passed
+  through `activateConv`, so the session view calls `ensureActiveInterest`
+  (`store/interest.ts`) during render; the conversation's `interestAsked` flag
+  makes that a no-op after the first request until the conversation is released
+  or its tab becomes active again, so a redraw-heavy pane does not re-ask the
+  core every frame. `syncTabInterest` runs from the chatspace render to
+  downgrade hidden tabs and promote the active one.
 - **Reconnect**: interest lives on the core's broker subscription, keyed by the
   Transport's subscribe id, so a socket blip reattaches with interest intact and
   the client does nothing. Only a fresh subscription (`hello{resumed:false}`,
   from a page reload or an expired grace window) makes the client re-assert
-  `full` for each session's active conversation (`resubscribeActive`,
-  `store/interest.ts`). A resume delivers no snapshot and no re-materialization,
-  only the batches buffered across the blip.
+  `full` for the active session tab's conversation (`resubscribeActive`,
+  `store/interest.ts`); hidden tabs stay at the subscription's default summary
+  interest. A resume delivers no snapshot and no re-materialization, only the
+  batches buffered across the blip.
 - **State records**: every non-stream update is one `state` event
   `{key, value?, removed?}` applied through `applyState` (`store/apply.ts`),
   which dispatches on the key's namespace (`account`, `session`, `conv`,
@@ -302,6 +316,20 @@ Unread and highlight are never persisted and never cross back to the core.
   deletes the key (and, for `session/`, the whole session subtree). A dropped delivery is recovered by the
   core re-sending the latest value per key, so the client needs no gap
   bookkeeping.
+- **Redraw signalling**: `applyEnvelope`/`applySendResult` return whether the
+  update changed something rendered through the coarse path; the composition
+  root requests a redraw only then. Background summaries for an already-unread
+  conversation, unchanged set-to records, and hidden typing are visible no-ops.
+  Presence and active-conversation typing also emit fine-grained `StoreEvent`s
+  (`store/events.ts`). The chatspace keeps the single subscription and derives
+  a memoized live-name set: active DM partner / channel members / active self
+  (the sidebar footer), the friends/bookmarks popout while open, and the open
+  character menu's target. Presence for any other character causes no redraw;
+  typing events are already filtered to the active session+conversation by
+  `applyTyping`. Static surfaces (search results, modals, command palettes) do
+  not subscribe. The transport itself has no renderer or store dependency:
+  `main.ts` wires its envelope/result callbacks to the write path and the redraw
+  decision.
 
 - **Optimistic sends**: `sendDraft` creates an entry with a stable id and
   `send:'pending'`. A successful ack marks it `sent` but deliberately keeps the
@@ -339,10 +367,12 @@ every change is observable that way, so the store follows one rule:
   payload (a resync, a repeated presence refresh) is a no-op that keeps the
   existing reference, so re-sent records do not churn dependent views.
 - **Containers are revisioned.** `EntryWindow.rev` (and the store-level
-  `conversationsRev`/`unreadRev`) must bump on every content change. Mutate
-  entries only through the `store/window.ts` helpers, which bump `rev`; the
-  optimistic-send ack replaces the entry and bumps `rev` rather than writing a
-  field in place.
+  `conversationsRev`/`unreadRev`, with the per-session narrow revisions
+  `conversationsRevBySession`/`unreadRevBySession`) must bump on every content
+  change. Mutate entries only through the `store/window.ts` helpers, which bump
+  `rev`; the optimistic-send ack replaces the entry and bumps `rev` rather than
+  writing a field in place. Presence and typing changes additionally emit
+  `StoreEvent`s for the chatspace's live-name subscription.
 
 An in-place write that does not replace the record or bump a revision is
 invisible to every view that memoizes on it — a stale-UI bug. When adding a
@@ -375,8 +405,15 @@ Mithril re-diffs every mounted view per redraw, so bound **mounted work**.
 - Only the active tab renders content; only the active conversation renders its
   timeline. Evict least-recently-viewed timelines.
 - Bounded/chunked log with a hard cap (no message-list virtualization);
-  stable `key` = entry id; `content-visibility: auto` +
-  `contain-intrinsic-size` where supported.
+  stable `key` = entry id; row vnodes are reconciled per entry via
+  `MessageRowCache` (a live append builds one row, a trim drops one) and
+  `content-visibility: auto` + `contain-intrinsic-size` skip offscreen rows
+  where supported, keeping the newest rows always rendered for stable pinning.
+- Typing and presence changes are delivered as fine-grained store events to the
+  single workspace-level subscription; hidden conversations do not store typing
+  or trigger redraws, and presence outside the small live-name set (active
+  conversation, sidebar self, open friends popout, open character menu) is
+  ignored. Modals and palettes are treated as static snapshots.
 - `ChannelRoster` *does* virtualize above `VIRTUAL_MIN` (~120) members: only
   the viewport rows plus overscan render, with padding standing in for the rest
   (`presence/rosterWindow.ts`).

@@ -1,6 +1,7 @@
 import type { AccountState, AdsStatus, Batch, ConvStatePayload, ConvView, ChannelsPayload, Envelope, Event, FriendsPayload, IgnoresPayload, InvitesPayload, MemberInfo, MessagePayload, PresencePayload, SearchNotice, SessionSnapshot, Snapshot, StatePayload, SummaryPayload, TypingPayload } from "../transport/protocol.js";
 import { convKey, parseConvKey, type ConvRef } from "../transport/protocol.js";
-import { INVITES_KEY, type Conversation, type Entry, type EntryWindow, type Store, applyPresence } from "./state.js";
+import { INVITES_KEY, type Conversation, type Entry, type EntryWindow, type Store, applyPresence, bumpConversationsRev, bumpUnreadRev } from "./state.js";
+import { emit } from "./events.js";
 import { isConvFocused } from "./unread.js";
 import { playAttention } from "../sound.js";
 import { request } from "../render.js";
@@ -10,17 +11,21 @@ import { ensureWindow, insertLive, toEntry, trimWindow } from "./window.js";
 // The single write path into the domain store. Every event batch, snapshot,
 // account update, and send-result passes through here.
 
-export function applyEnvelope(store: Store, view: View, env: Envelope): void {
+/** applyEnvelope is the single write entry for server events. It returns
+ * whether the update changed anything the UI renders through the coarse
+ * change path; fine-grained presence/typing changes are emitted as store
+ * events for the workspace live-name subscription and return false here. */
+export function applyEnvelope(store: Store, view: View, env: Envelope): boolean {
 	switch (env.t) {
 		case "snapshot":
 			applySnapshot(store, view, env.d as Snapshot);
-			break;
+			return true;
 		case "account_state":
-			applyAccount(store, view, env.d as AccountState);
-			break;
+			return applyAccount(store, view, env.d as AccountState);
 		case "batch":
-			applyBatch(store, view, env.d as Batch);
-			break;
+			return applyBatch(store, view, env.d as Batch);
+		default:
+			return false;
 	}
 }
 
@@ -40,21 +45,21 @@ export function applySendResult(
 	cid: string,
 	accepted: boolean,
 	errorMsg?: string,
-): void {
+): boolean {
 	const p = store.pending[cid];
 	if (p === undefined) {
-		return;
+		return false;
 	}
 	const win = store.entries[p.session]?.[convKey(p.conv)];
 	if (win === undefined) {
 		delete store.pending[cid];
-		return;
+		return false;
 	}
 	const idx = win.items.findIndex((e) => e.id === p.entryId);
 	const entry = idx < 0 ? undefined : win.items[idx];
 	if (entry === undefined) {
 		delete store.pending[cid];
-		return;
+		return false;
 	}
 	if (!accepted) {
 		delete store.pending[cid];
@@ -65,6 +70,7 @@ export function applySendResult(
 		error: errorMsg,
 	};
 	win.rev++;
+	return true;
 }
 
 // --- snapshot ---
@@ -102,8 +108,17 @@ function applySnapshot(store: Store, view: View, snap: Snapshot): void {
 		}
 		convs[s.character] = per;
 	}
+	const previousSessions = Object.keys(store.conversations);
 	store.conversations = convs;
-	store.conversationsRev++;
+	bumpConversationsRev(store);
+	// Snapshot rebuilt every session's conversation map (and may have dropped
+	// unread/highlight rows); invalidate the narrow caches and the title marker.
+	const affected = new Set([...previousSessions, ...Object.keys(convs)]);
+	for (const session of affected) {
+		store.conversationsRevBySession[session] =
+			(store.conversationsRevBySession[session] ?? 0) + 1;
+		bumpUnreadRev(store, session);
+	}
 
 	// Drop windows for conversations that no longer exist.
 	for (const [session, per] of Object.entries(store.entries)) {
@@ -165,7 +180,8 @@ function applySessionLost(store: Store, view: View, character: string): void {
 	delete view.windowLru[character];
 	delete view.invitesClosed[character];
 	delete view.activeConv[character];
-	store.conversationsRev++;
+	bumpConversationsRev(store, character);
+	bumpUnreadRev(store, character);
 	reconcileTabs(view, store);
 }
 
@@ -180,29 +196,61 @@ function applyInvites(
 	view: View,
 	session: string,
 	p: InvitesPayload | undefined,
-): void {
+): boolean {
 	const record = store.sessions[session];
 	if (record === undefined) {
-		return;
+		return false;
 	}
 	const list = p?.invites ?? [];
-	const previous = new Set((record.invites ?? []).map((inv) => convKey(inv.conv)));
+	const previousList = record.invites ?? [];
+	const previous = new Set(previousList.map((inv) => convKey(inv.conv)));
 	const arrived = list.some((inv) => !previous.has(convKey(inv.conv)));
+	const listChanged = !sameInvites(previousList, list);
 	record.invites = list;
+	let visibilityChanged = false;
 	if (list.length === 0) {
-		delete view.invitesClosed[session];
+		if (view.invitesClosed[session] !== undefined) {
+			delete view.invitesClosed[session];
+			visibilityChanged = true;
+		}
 		if (view.activeConv[session] === INVITES_KEY) {
 			delete view.activeConv[session];
+			visibilityChanged = true;
 		}
 	} else if (arrived) {
-		delete view.invitesClosed[session];
+		if (view.invitesClosed[session] !== undefined) {
+			delete view.invitesClosed[session];
+			visibilityChanged = true;
+		}
 	}
+	return listChanged || visibilityChanged;
+}
+
+/** sameInvites reports whether two invitation lists describe the same rooms. */
+function sameInvites(a: readonly { conv: ConvRef; title?: string; invitedBy?: string }[], b: readonly { conv: ConvRef; title?: string; invitedBy?: string }[]): boolean {
+	if (a.length !== b.length) {
+		return false;
+	}
+	for (let i = 0; i < a.length; i++) {
+		const x = a[i];
+		const y = b[i];
+		if (
+			x === undefined ||
+			y === undefined ||
+			convKey(x.conv) !== convKey(y.conv) ||
+			x.title !== y.title ||
+			x.invitedBy !== y.invitedBy
+		) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /** applyChannels replaces the core-wide channel catalog, ordered by
  * population (user count) descending so the join dialog lists the busiest
  * channels first. Core-wide, never per-session; safe to call from any event. */
-function applyChannels(store: Store, p: ChannelsPayload): void {
+function applyChannels(store: Store, p: ChannelsPayload): boolean {
 	store.channels = {
 		loaded: p.loaded === true,
 		official: [...(p.official ?? [])].sort(
@@ -216,6 +264,7 @@ function applyChannels(store: Store, p: ChannelsPayload): void {
 				),
 		),
 	};
+	return true;
 }
 
 function pickActive(
@@ -259,7 +308,10 @@ function newestConvKey(
 	return best;
 }
 
-function applyAccount(store: Store, view: View, state: AccountState): void {
+function applyAccount(store: Store, view: View, state: AccountState): boolean {
+	const previous = store.account;
+	const phaseBefore = view.phase;
+	const errorBefore = view.credentialsError;
 	store.account = state;
 	// applyAccount is the sole driver of the credentials gate: the client stays
 	// on the boot spinner while restoring, and only the core's verdict reveals
@@ -281,21 +333,36 @@ function applyAccount(store: Store, view: View, state: AccountState): void {
 		case "checking":
 			break;
 	}
+	return (
+		previous.status !== state.status ||
+		previous.reason !== state.reason ||
+		previous.persisted !== state.persisted ||
+		!sameStrings(previous.characters ?? [], state.characters ?? []) ||
+		phaseBefore !== view.phase ||
+		errorBefore !== view.credentialsError
+	);
 }
 
 // --- batch events ---
 
-function applyBatch(store: Store, view: View, batch: Batch): void {
+function applyBatch(store: Store, view: View, batch: Batch): boolean {
+	let changed = false;
 	for (const ev of batch.events ?? []) {
 		switch (ev.kind) {
 			case "message":
-				applyMessage(store, view, ev);
+				if (applyMessage(store, view, ev)) {
+					changed = true;
+				}
 				break;
 			case "state":
-				applyState(store, view, ev.payload);
+				if (applyState(store, view, ev.payload)) {
+					changed = true;
+				}
 				break;
 			case "conv_view":
-				applyConvView(store, ev.payload);
+				if (applyConvView(store, ev.payload)) {
+					changed = true;
+				}
 				break;
 			case "error": {
 				// A pending [session] open is dropped on any session error: a rejected
@@ -306,11 +373,13 @@ function applyBatch(store: Store, view: View, batch: Batch): void {
 				}
 				if (ev.payload.message !== undefined && ev.payload.message !== "") {
 					pushToast(view, ev.payload.message);
+					changed = true;
 				}
 				break;
 			}
 		}
 	}
+	return changed;
 }
 
 /** applyState dispatches one set-to record by its key namespace. Every former
@@ -318,9 +387,9 @@ function applyBatch(store: Store, view: View, batch: Batch): void {
  * metadata and removal, activity, typing, presence, and search notices. The
  * event no longer carries a session; the key's first path segment past the
  * namespace is it (session/character is the namespace's whole rest). */
-function applyState(store: Store, view: View, sp: StatePayload | undefined): void {
+function applyState(store: Store, view: View, sp: StatePayload | undefined): boolean {
 	if (sp === undefined || typeof sp.key !== "string") {
-		return;
+		return false;
 	}
 	const slash = sp.key.indexOf("/");
 	const ns = slash < 0 ? sp.key : sp.key.slice(0, slash);
@@ -331,20 +400,16 @@ function applyState(store: Store, view: View, sp: StatePayload | undefined): voi
 	const session = sep < 0 ? rest : rest.slice(0, sep);
 	switch (ns) {
 		case "account":
-			applyAccountState(store, rest, sp);
-			break;
+			return applyAccountState(store, rest, sp);
 		case "session":
-			applySessionKey(store, view, rest, sp);
-			break;
+			return applySessionKey(store, view, rest, sp);
 		case "conv":
-			applyConvKey(store, session, sep < 0 ? "" : rest.slice(sep + 1), sp);
-			break;
+			return applyConvKey(store, session, sep < 0 ? "" : rest.slice(sep + 1), sp);
 		case "summary": {
 			const v = sp.value as SummaryPayload | undefined;
-			if (v !== undefined && sep >= 0) {
-				applySummary(store, view, session, parseConvKey(rest.slice(sep + 1)), v);
-			}
-			break;
+			return v !== undefined && sep >= 0
+				? applySummary(store, view, session, parseConvKey(rest.slice(sep + 1)), v)
+				: false;
 		}
 		case "typing": {
 			const v = sp.value as TypingPayload | undefined;
@@ -352,30 +417,40 @@ function applyState(store: Store, view: View, sp: StatePayload | undefined): voi
 			// The key is <kind:id>/<character>; a character name carries no '/'.
 			const cut = seg.lastIndexOf("/");
 			if (v !== undefined && cut > 0) {
-				applyTyping(store, session, parseConvKey(seg.slice(0, cut)), seg.slice(cut + 1), v);
+				applyTyping(store, view, session, parseConvKey(seg.slice(0, cut)), seg.slice(cut + 1), v);
 			}
-			break;
+			return false;
 		}
 		case "character": {
 			const v = sp.value as PresencePayload | undefined;
 			if (v !== undefined) {
+				// A changed presence record emits a fine-grained event; the workspace
+				// subscription requests a redraw only for live names, so presence is
+				// not a coarse change.
 				applyPresence(store, v, true);
 			}
-			break;
+			return false;
 		}
 		case "search":
 			applySearchState(store, view, session, sp);
-			break;
-		case "ads":
+			return false;
+		case "ads": {
+			const visible = view.modal?.kind === "ads" && view.activeSession === session;
 			if (sp.removed === true) {
+				const had = store.ads[session] !== undefined;
 				delete store.ads[session];
-			} else if (sp.value !== undefined) {
-				store.ads[session] = sp.value as AdsStatus;
+				return visible && had;
 			}
-			break;
+			if (sp.value !== undefined) {
+				store.ads[session] = sp.value as AdsStatus;
+				return visible;
+			}
+			return false;
+		}
 		case "invites":
-			applyInvites(store, view, session, sp.value as InvitesPayload | undefined);
-			break;
+			return applyInvites(store, view, session, sp.value as InvitesPayload | undefined);
+		default:
+			return false;
 	}
 }
 
@@ -383,29 +458,24 @@ function applyAccountState(
 	store: Store,
 	rest: string,
 	sp: StatePayload,
-): void {
+): boolean {
 	switch (rest) {
 		case "friends": {
 			const fp = sp.value as FriendsPayload | undefined;
-			if (fp !== undefined) {
-				applyFriends(store, fp.friends ?? [], fp.bookmarks ?? []);
-			}
-			break;
+			return fp !== undefined
+				? applyFriends(store, fp.friends ?? [], fp.bookmarks ?? [])
+				: false;
 		}
 		case "ignores": {
 			const ip = sp.value as IgnoresPayload | undefined;
-			if (ip !== undefined) {
-				applyIgnores(store, ip.ignores);
-			}
-			break;
+			return ip !== undefined ? applyIgnores(store, ip.ignores) : false;
 		}
 		case "catalog": {
 			const cp = sp.value as ChannelsPayload | undefined;
-			if (cp !== undefined) {
-				applyChannels(store, cp);
-			}
-			break;
+			return cp !== undefined ? applyChannels(store, cp) : false;
 		}
+		default:
+			return false;
 	}
 }
 
@@ -414,12 +484,12 @@ function applySessionKey(
 	view: View,
 	character: string,
 	sp: StatePayload,
-): void {
+): boolean {
 	if (sp.removed === true) {
 		applySessionLost(store, view, character);
-		return;
+		return true;
 	}
-	applySessionStateValue(store, character, sp.value as Parameters<typeof applySessionStateValue>[2]);
+	return applySessionStateValue(store, character, sp.value as Parameters<typeof applySessionStateValue>[2]);
 }
 
 function applyConvKey(
@@ -427,19 +497,16 @@ function applyConvKey(
 	session: string,
 	convPart: string,
 	sp: StatePayload,
-): void {
+): boolean {
 	if (convPart === "") {
-		return;
+		return false;
 	}
 	const conv = parseConvKey(convPart);
 	if (sp.removed === true) {
-		removeConv(store, session, convKey(conv));
-		return;
+		return removeConv(store, session, convKey(conv));
 	}
 	const v = sp.value as ConvStatePayload | undefined;
-	if (v !== undefined) {
-		applyConvValue(store, session, conv, v);
-	}
+	return v !== undefined ? applyConvValue(store, session, conv, v) : false;
 }
 
 function applySearchState(
@@ -453,39 +520,51 @@ function applySearchState(
 	// cached set only when a dialog is actually showing it.
 	noteSearchRevision(store, session, notice?.revision ?? 0);
 	if (view.modal?.kind === "search" && view.activeSession === session) {
-		void recallSearch(store, session).then(request);
+		void recallSearch(store, session).then((changed) => {
+			if (changed) {
+				request();
+			}
+		});
 	}
 }
 
-function ensureConv(store: Store, session: string, conv: ConvRef): Conversation {
+function ensureConv(
+	store: Store,
+	session: string,
+	conv: ConvRef,
+): { conv: Conversation; created: boolean } {
 	const per = (store.conversations[session] ??= {});
 	const key = convKey(conv);
 	const existing = per[key];
 	if (existing !== undefined) {
-		return existing;
+		return { conv: existing, created: false };
 	}
-	store.conversationsRev++;
-	return (per[key] = {
-		key,
-		conv,
-		session,
-		unread: false,
-		highlight: false,
-		lastActivity: 0,
-		typing: {},
-		materialized: false,
-	});
+	bumpConversationsRev(store, session);
+	return {
+		conv: (per[key] = {
+			key,
+			conv,
+			session,
+			unread: false,
+			highlight: false,
+			lastActivity: 0,
+			typing: {},
+			materialized: false,
+		}),
+		created: true,
+	};
 }
 
-function applyMessage(store: Store, view: View, ev: Extract<Event, { kind: "message" }>): void {
+function applyMessage(store: Store, view: View, ev: Extract<Event, { kind: "message" }>): boolean {
 	const p = ev.payload;
 	if (p === undefined) {
-		return;
+		return false;
 	}
 	// The message payload carries its session; the entry no longer repeats it.
 	const session = p.session;
 	const key = convKey(p.conv);
-	const conv = ensureConv(store, session, p.conv);
+	const { conv, created } = ensureConv(store, session, p.conv);
+	let changed = created;
 	const time = p.entry.createdAtMs;
 	conv.lastActivity = Math.max(conv.lastActivity, time);
 
@@ -513,7 +592,8 @@ function applyMessage(store: Store, view: View, ev: Extract<Event, { kind: "mess
 			dirty = true;
 		}
 		if (dirty) {
-			store.unreadRev++;
+			bumpUnreadRev(store, session);
+			changed = true;
 		}
 	}
 
@@ -535,23 +615,31 @@ function applyMessage(store: Store, view: View, ev: Extract<Event, { kind: "mess
 			if (idx >= 0) {
 				win.items.splice(idx, 1);
 				win.rev++;
+				changed = true;
 			}
 		}
 	}
 
-	insertLive(
-		win,
-		toEntry(p.entry, p.self),
-		isMsgPinned(view, session, key) || p.self,
-	);
+	if (
+		insertLive(
+			win,
+			toEntry(p.entry, p.self),
+			isMsgPinned(view, session, key) || p.self,
+		)
+	) {
+		changed = true;
+	}
+	return changed;
 }
 
-function applyConvView(store: Store, v: ConvView): void {
+function applyConvView(store: Store, v: ConvView): boolean {
 	const key = convKey(v.conv);
-	const conv = ensureConv(store, v.session, v.conv);
+	const { conv, created } = ensureConv(store, v.session, v.conv);
+	let changed = created;
 	if (v.title !== undefined && v.title !== "" && conv.title !== v.title) {
 		conv.title = v.title;
-		store.conversationsRev++;
+		bumpConversationsRev(store, v.session);
+		changed = true;
 	}
 	// description/mode/role are read only by the (non-memoized) conversation
 	// header and detail dialog, so they are written in place instead of bumping
@@ -559,20 +647,28 @@ function applyConvView(store: Store, v: ConvView): void {
 	// every member-list refresh. A future reader that memoizes on the
 	// Conversation reference must add a narrow revision here first.
 	if (v.description !== undefined && v.description !== "") {
-		conv.description = v.description;
+		if (conv.description !== v.description) {
+			conv.description = v.description;
+			changed = true;
+		}
 	}
 	if (v.mode !== undefined && v.mode !== "") {
-		conv.mode = v.mode;
+		if (conv.mode !== v.mode) {
+			conv.mode = v.mode;
+			changed = true;
+		}
 	}
 	// role is set-to and changes only on a promotion/demotion; assign only when
 	// it actually differs so a repeat materialization is a no-op.
 	if (v.role !== undefined && conv.role !== v.role) {
 		conv.role = v.role;
+		changed = true;
 	}
 	if (v.members !== undefined) {
 		const names = v.members.map((m) => m.name);
 		if (!sameStrings(conv.members, names)) {
 			conv.members = names;
+			changed = true;
 		}
 		for (const m of v.members) {
 			applyPresence(
@@ -594,6 +690,7 @@ function applyConvView(store: Store, v: ConvView): void {
 	// marks, same as a live conversation_state.
 	if (v.ops !== undefined && !sameStrings(conv.ops, v.ops)) {
 		conv.ops = [...v.ops];
+		changed = true;
 	}
 
 	const per = (store.entries[v.session] ??= {});
@@ -635,7 +732,7 @@ function applyConvView(store: Store, v: ConvView): void {
 		prunePending(store, v.session, win);
 		per[key] = win;
 		conv.materialized = true;
-		return;
+		return true;
 	}
 
 	// A full materialization is a fresh newest window: keep only live entries
@@ -663,10 +760,12 @@ function applyConvView(store: Store, v: ConvView): void {
 		liveSeq: live,
 		rev: 0,
 	};
+	changed = true;
 	trimWindow(win, true);
 	prunePending(store, v.session, win);
 	per[key] = win;
 	conv.materialized = true;
+	return changed;
 }
 
 /** dedupById keeps the first entry per id, preserving order. Kept live entries
@@ -717,58 +816,95 @@ function sameStrings(a: readonly string[] | undefined, b: readonly string[]): bo
 // metadata only for a conversation the character is in, so creating on an
 // unknown conversation is correct (there is no out-of-order resurrection to
 // guard against).
-function applyConvValue(store: Store, session: string, convRef: ConvRef, p: ConvStatePayload): void {
-	const conv = ensureConv(store, session, convRef);
+function applyConvValue(store: Store, session: string, convRef: ConvRef, p: ConvStatePayload): boolean {
+	const { conv, created } = ensureConv(store, session, convRef);
+	let changed = created;
 	if (p.title !== undefined && p.title !== "" && conv.title !== p.title) {
 		conv.title = p.title;
-		store.conversationsRev++;
+		bumpConversationsRev(store, session);
+		changed = true;
 	}
 	// description/mode/role are non-memoized fields: see applyConvView for why
 	// they are written in place rather than bumping conversationsRev.
 	// description is sparse: undefined means unchanged (keep the copy), an empty
 	// string is an explicit clear.
-	if (p.description !== undefined) {
+	if (p.description !== undefined && conv.description !== p.description) {
 		conv.description = p.description;
+		changed = true;
 	}
-	if (p.mode !== undefined && p.mode !== "") {
+	if (p.mode !== undefined && p.mode !== "" && conv.mode !== p.mode) {
 		conv.mode = p.mode;
+		changed = true;
 	}
 	// role is set-to; assign only on an actual promotion/demotion.
 	if (p.role !== undefined && conv.role !== p.role) {
 		conv.role = p.role;
+		changed = true;
 	}
 	if (p.members != null && !sameStrings(conv.members, p.members)) {
 		conv.members = [...p.members];
+		changed = true;
 	}
 	// ops is always present and set-to; an empty list clears the op marks.
 	if (p.ops != null && !sameStrings(conv.ops, p.ops)) {
 		conv.ops = [...p.ops];
+		changed = true;
 	}
+	return changed;
 }
 
-// removeConv drops a conversation and its loaded window (left/gone).
-function removeConv(store: Store, session: string, key: string): void {
+// removeConv drops a conversation and its loaded window (left/gone). Returns
+// whether anything was present/changed (idempotent re-deletes are no-ops).
+function removeConv(store: Store, session: string, key: string): boolean {
+	const conv = store.conversations[session]?.[key];
+	const hadWindow = store.entries[session]?.[key] !== undefined;
+	if (conv === undefined && !hadWindow) {
+		return false;
+	}
 	delete store.conversations[session]?.[key];
 	delete store.entries[session]?.[key];
-	store.conversationsRev++;
+	bumpConversationsRev(store, session);
+	if (conv !== undefined && (conv.unread || conv.highlight)) {
+		bumpUnreadRev(store, session);
+	}
+	return true;
 }
 
 function applyTyping(
 	store: Store,
+	view: View,
 	session: string,
 	convRef: ConvRef,
 	character: string,
 	p: TypingPayload,
 ): void {
+	// Typing is only rendered for the active session tab's active conversation;
+	// records for hidden conversations are dropped at the boundary so they can
+	// never accumulate stale state or trigger redraw work.
+	const key = convKey(convRef);
+	if (view.activeSession !== session || view.activeConv[session] !== key) {
+		return;
+	}
 	// Typing is a signal about a conversation, not a reason to create one.
-	const conv = store.conversations[session]?.[convKey(convRef)];
+	const conv = store.conversations[session]?.[key];
 	if (conv === undefined) {
 		return;
 	}
+	const existing = conv.typing[character];
+	let changed = false;
 	if (p.on) {
-		conv.typing[character] = { at: Date.now(), paused: p.paused === true };
+		const paused = p.paused === true;
+		changed = existing === undefined || existing.paused !== paused;
+		conv.typing[character] = { at: Date.now(), paused };
 	} else {
+		if (existing === undefined) {
+			return;
+		}
 		delete conv.typing[character];
+		changed = true;
+	}
+	if (changed) {
+		emit(store, { kind: "typing", session, key });
 	}
 }
 
@@ -778,13 +914,14 @@ function applySummary(
 	session: string,
 	convRef: ConvRef,
 	p: SummaryPayload,
-): void {
+): boolean {
 	// A summary is a signal about a conversation the client already knows (every
 	// live conversation is in the snapshot); it never creates one.
 	const conv = store.conversations[session]?.[convKey(convRef)];
 	if (conv === undefined) {
-		return;
+		return false;
 	}
+	let changed = false;
 	// Play the attention sound for elevated traffic. A summary is the only
 	// activity signal a background conversation sees, and a full-interest
 	// subscriber also gets the message event, so the chime keys off summary
@@ -811,28 +948,38 @@ function applySummary(
 			dirty = true;
 		}
 		if (dirty) {
-			store.unreadRev++;
+			bumpUnreadRev(store, session);
+			changed = true;
 		}
 	}
 	if (p.title !== undefined && p.title !== "" && conv.title !== p.title) {
 		conv.title = p.title;
-		store.conversationsRev++;
+		bumpConversationsRev(store, session);
+		changed = true;
 	}
+	// lastActivity is not rendered (the sidebar orders by title), so a later
+	// summary for an already-unread conversation is a visible no-op.
 	conv.lastActivity = Math.max(conv.lastActivity, Date.parse(p.lastActivity) || 0);
+	return changed;
 }
 
 function applyFriends(
 	store: Store,
 	friends: MemberInfo[],
 	bookmarks: MemberInfo[],
-): void {
+): boolean {
 	// Friends/bookmarks are account-wide: the broker de-duplicates them to one
 	// event, so the store holds a single split rather than one per session. A
 	// character that is both appears in both lists; unionFriends() deduplicates.
-	store.friends = [...friends].sort((a, b) => a.name.localeCompare(b.name));
-	store.bookmarks = [...bookmarks].sort((a, b) =>
+	const nextFriends = [...friends].sort((a, b) => a.name.localeCompare(b.name));
+	const nextBookmarks = [...bookmarks].sort((a, b) =>
 		a.name.localeCompare(b.name),
 	);
+	const changed =
+		!sameMemberNames(store.friends, nextFriends) ||
+		!sameMemberNames(store.bookmarks, nextBookmarks);
+	store.friends = nextFriends;
+	store.bookmarks = nextBookmarks;
 	for (const contact of [...friends, ...bookmarks]) {
 		applyPresence(
 			store,
@@ -847,13 +994,32 @@ function applyFriends(
 			true,
 		);
 	}
+	return changed;
+}
+
+/** sameMemberNames compares the display names/order of two contact lists; the
+ * presence fields are applied separately through applyPresence events. */
+function sameMemberNames(a: readonly MemberInfo[], b: readonly MemberInfo[]): boolean {
+	if (a.length !== b.length) {
+		return false;
+	}
+	for (let i = 0; i < a.length; i++) {
+		if (a[i]?.name !== b[i]?.name) {
+			return false;
+		}
+	}
+	return true;
 }
 
 // applyIgnores replaces the account-wide ignore list (IGN init/list and
 // add/delete deltas both arrive as full set-to lists). Like friends, it is
 // applied to every session.
-function applyIgnores(store: Store, ignores: string[]): void {
+function applyIgnores(store: Store, ignores: string[]): boolean {
+	if (sameStrings(store.ignores, ignores)) {
+		return false;
+	}
 	store.ignores = [...ignores];
+	return true;
 }
 
 function applySessionStateValue(
@@ -867,9 +1033,9 @@ function applySessionStateValue(
 				autoRetry?: boolean;
 		  }
 		| undefined,
-): void {
+): boolean {
 	if (p === undefined) {
-		return;
+		return false;
 	}
 	const existing = store.sessions[character];
 	if (existing !== undefined) {
@@ -877,11 +1043,19 @@ function applySessionStateValue(
 		// tab strip, and sidebar), so the state fields are written in place;
 		// rebuilding the whole snapshot would allocate on every state change. A
 		// future memoized reader must add a session revision first.
+		const changed =
+			existing.state !== p.state ||
+			existing.reason !== p.reason ||
+			existing.severity !== p.severity ||
+			existing.autoRetry !== p.autoRetry;
+		if (!changed) {
+			return false;
+		}
 		existing.state = p.state;
 		existing.reason = p.reason;
 		existing.severity = p.severity;
 		existing.autoRetry = p.autoRetry;
-		return;
+		return true;
 	}
 	store.sessions[character] = {
 		character,
@@ -894,4 +1068,5 @@ function applySessionStateValue(
 		conversations: [],
 		invites: [],
 	};
+	return true;
 }

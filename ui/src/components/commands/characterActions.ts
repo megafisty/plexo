@@ -25,6 +25,7 @@ import {
 	type MemberCapabilities,
 	type RoomOps,
 } from "../../lib/moderation.js";
+import { request } from "../../render.js";
 import { activateConv, setBookmark } from "../../store/commands.js";
 import { pushToast } from "../../store/state.js";
 import { type CommandItem, type CommandList } from "./list.js";
@@ -218,6 +219,7 @@ export const CharacterActionsList: CommandList<CharacterActionTarget> = {
 						context.view,
 						error !== null ? error : memberActionNotice(action, who),
 					);
+					request();
 				},
 			);
 			const mods = moderatorItems(

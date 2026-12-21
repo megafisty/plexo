@@ -29,14 +29,22 @@ A presentational or primitive component never imports `store/`, `context/`, or
 ## Dataflow
 
 ```
-F-Chat ─ core ─ WS ─ transport/ws.ts ── applyEnvelope(Store) ──
-                    request()           ◀── mark dirty ───┘
-                            │
+F-Chat ─ core ─ WS ─ transport/ws.ts ─(callbacks)─ main.ts ─┐
+                                                            ├─ applyEnvelope/applySendResult(Store)
+                                                            │        │ changed? -> request()
+                                                            │        └─ StoreEvent -> Chatspace live-name set -> request()
+                                                            ▼
               containers re-read Store/View ─▶ presentational (pure)
                             ▲
    intent ── View ──────────┤
           └─ dispatch(Command) ── transport/ws.ts ── core
 ```
+
+`transport/ws.ts` owns only the socket, envelope decoding/correlation, and
+reconnect; it imports neither the store nor the renderer. `main.ts` wires its
+callbacks to the store write path and requests a redraw only when a coarse
+change is reported or the chatspace's single live-name subscription reacts to a
+fine-grained presence/typing event.
 
 Two non-overlapping mutation paths: `Store` (only `applyEnvelope`/
 `applySendResult` and the optimistic send in `commands.ts`) and `View` (UI
@@ -52,11 +60,18 @@ local). `dispatch(Command)` is the only way to reach the core.
    content is immutable `m.trust(entry.html)`.
 6. Key every list item (`entry.id`, `conv.key`, `tab.id`).
 7. Memoize expensive subtrees rather than recomputing every redraw, keyed on
-   store revisions (`conversationsRev`, `unreadRev`) or an entry window's `rev`
-   (`render.ts`; `ConversationSidebar`, `ChannelRoster`). Use only
-   `render.memo`/`render.pure` for skip decisions: no ad-hoc vnode caches on
-   component state, and no raw `onbeforeupdate` except a controlled input's
-   external re-seed (`Palette`).
+   store revisions (`conversationsRev`, `unreadRev`, or their per-session
+   narrow counterparts) or an entry window's `rev` (`render.ts`;
+   `ConversationSidebar`, `ChannelRoster`, `MessageRowCache` for per-entry row
+   vnodes). The chatspace holds the one `store/events.ts` subscription: it
+   derives a memoized live-name set (active DM partner / channel members / self,
+   open friends popout, open character menu) and requests a redraw only when a
+   name in that set changes; typing is already filtered to the active
+   conversation. Static data such as search results, modals, and frozen palettes
+   never subscribe. Use only
+   `render.memo`/`render.pure` or the explicit row/entry caches for skip
+   decisions: no raw `onbeforeupdate` except a controlled input's external
+   re-seed (`Palette`).
 8. No ambient globals, except `context.ts` (the sanctioned provider) and the
    root singletons `transport/ws.ts` and `sound.ts`.
 9. Siblings never import each other's state; coordinate via the store or parent.

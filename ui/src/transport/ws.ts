@@ -1,11 +1,15 @@
-import { request } from "../render.js";
-import { applyEnvelope, applySendResult } from "../store/apply.js";
-import type { Store } from "../store/state.js";
-import type { View } from "../store/state.js";
-import { type Command, type CommandInput, isEnvelope, nextCID, type Result } from "./protocol.js";
-// The browser WebSocket transport. It owns the connection, decodes envelopes
-// into the store, and reconnects with backoff. It is the only module that
-// talks to the core.
+import {
+	type Command,
+	type CommandInput,
+	type Envelope,
+	isEnvelope,
+	nextCID,
+	type Result,
+} from "./protocol.js";
+// The browser WebSocket transport. It owns the connection, decodes envelopes,
+// correlates command cids, and reconnects with backoff. It knows nothing about
+// the store or the renderer: the composition root wires onEnvelope/onResult to
+// the store write path and decides whether to request a redraw.
 
 /** CommandResult reports the core's synchronous ack/err for one command. */
 export interface CommandResult {
@@ -22,8 +26,13 @@ export interface Transport {
 
 /** ConnectOpts configures the transport callbacks. */
 export interface ConnectOpts {
+	/** onEnvelope fires for each decoded snapshot/batch/account_state event. */
+	onEnvelope?: (env: Envelope) => void;
 	/** onResult fires once per command with the matching ack/err. */
 	onResult?: (cid: string, result: CommandResult) => void;
+	/** onOpen fires when the socket opens and its durable subscription attach
+	 * has been sent. */
+	onOpen?: () => void;
 	/** onHello fires once per connection when the core's hello arrives, carrying
 	 * whether this socket resumed an existing durable subscription. Interest
 	 * survives a resume, so the caller re-asserts it only when resumed is false
@@ -45,12 +54,8 @@ function newSubscriptionID(): string {
 }
 
 /** connect opens the core socket and keeps it open. */
-export function connect(
-	store: Store,
-	view: View,
-	opts: ConnectOpts = {},
-): Transport {
-	const { onResult, onHello, onClose } = opts;
+export function connect(opts: ConnectOpts = {}): Transport {
+	const { onEnvelope, onResult, onOpen, onHello, onClose } = opts;
 	const url = new URL("/ws", window.location.href);
 	url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 
@@ -70,8 +75,7 @@ export function connect(
 			socket.send(
 				JSON.stringify({ t: "subscribe", d: { id: subscriptionID } }),
 			);
-			store.core.connection = "open";
-			request();
+			onOpen?.();
 		};
 		socket.onmessage = (ev: MessageEvent<string>) => {
 			let decoded: unknown;
@@ -90,15 +94,11 @@ export function connect(
 			if (decoded.t === "hello") {
 				const h = decoded.d as { resumed?: boolean } | undefined;
 				onHello?.(h?.resumed === true);
-				request();
 				return;
 			}
-			applyEnvelope(store, view, decoded);
-			request();
+			onEnvelope?.(decoded);
 		};
 		socket.onclose = () => {
-			store.core.connection = "closed";
-			request();
 			onClose?.();
 			if (!stopped) {
 				scheduleReconnect();
@@ -125,13 +125,7 @@ export function connect(
 			const r = env.d as { code?: string; msg?: string } | undefined;
 			result = { accepted: false, errorCode: r?.code, errorMsg: r?.msg };
 		}
-		if (result.accepted) {
-			applySendResult(store, env.cid, true);
-		} else {
-			applySendResult(store, env.cid, false, result.errorMsg);
-		}
 		onResult?.(env.cid, result);
-		request();
 	};
 
 	const scheduleReconnect = (): void => {

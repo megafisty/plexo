@@ -67,6 +67,83 @@ export const MessageRow: Mithril.Component<MessageRowAttrs> = pure(
 	(next, prev) => next.entry === prev.entry && next.gender === prev.gender,
 );
 
+interface CachedMessageRow {
+	entry: Entry;
+	gender: string | undefined;
+	vnode: Mithril.Vnode<MessageRowAttrs, {}>;
+}
+
+/** MessageRowCache reconciles the timeline's row vnodes against the window's
+ * entries. A row is reused while its entry reference and speaker gender are
+ * unchanged; a live append builds one row and a trim drops one, instead of
+ * rebuilding up to WINDOW rows per message. */
+export class MessageRowCache {
+	private cache = new Map<string, CachedMessageRow>();
+	private list: Mithril.Vnode<MessageRowAttrs, {}>[] = [];
+
+	/** sync returns the row vnode list for `items`, reusing cached vnodes. The
+	 * returned array keeps its identity when no row or order changed. */
+	sync(
+		items: readonly Entry[],
+		genderOf: (speaker: string) => string | undefined,
+	): Mithril.Vnode<MessageRowAttrs, {}>[] {
+		const keep = new Set<string>();
+		const next: Mithril.Vnode<MessageRowAttrs, {}>[] = [];
+		let changed = false;
+		for (const entry of items) {
+			keep.add(entry.id);
+			const gender = genderOf(entry.speaker);
+			const cached = this.cache.get(entry.id);
+			if (
+				cached !== undefined &&
+				cached.entry === entry &&
+				cached.gender === gender
+			) {
+				next.push(cached.vnode);
+				continue;
+			}
+			const vnode = m(MessageRow, { key: entry.id, entry, gender });
+			this.cache.set(entry.id, { entry, gender, vnode });
+			next.push(vnode);
+			changed = true;
+		}
+		if (this.cache.size !== keep.size) {
+			for (const id of [...this.cache.keys()]) {
+				if (!keep.has(id)) {
+					this.cache.delete(id);
+				}
+			}
+			changed = true;
+		}
+		if (!changed && sameVNodeList(this.list, next)) {
+			return this.list;
+		}
+		this.list = next;
+		return next;
+	}
+
+	/** reset empties the cache on a conversation switch. */
+	reset(): void {
+		this.cache.clear();
+		this.list = [];
+	}
+}
+
+function sameVNodeList(
+	a: readonly Mithril.Vnode<MessageRowAttrs, {}>[],
+	b: readonly Mithril.Vnode<MessageRowAttrs, {}>[],
+): boolean {
+	if (a.length !== b.length) {
+		return false;
+	}
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function rowClass(e: Entry): string {
 	let cls = `kind-${e.kind}`;
 	if (e.self === true) {
@@ -103,9 +180,9 @@ function stateMark(e: Entry): Mithril.Vnode | null {
 // Older paging anchors on the first visible row's data-entry id, so prepending
 // (and the newest-edge trim that follows) never moves the user's place.
 //
-// Performance: the rendered row vnodes are memoized against the window's
-// mutation counter, so a redraw driven by typing/presence does not rebuild up
-// to WINDOW rows.
+// Performance: the rendered row vnodes are reconciled per entry (reusing
+// unchanged vnodes via MessageRowCache), and a window mutation or gender
+// change rebuilds only the affected rows instead of the whole capped window.
 
 /** Mithril lets a handler suppress its automatic redraw with `redraw = false`. */
 type MithrilEvent = Event & { redraw?: boolean };
@@ -121,6 +198,8 @@ export const MessageList: Mithril.Component = {
 		state.deferred = false;
 		state.deferTimer = undefined;
 		state.rows = [];
+		state.rowsCharactersRev = undefined;
+		state.rowCache = new MessageRowCache();
 		state.onscroll = (e: Event) => {
 			const ev = e as MithrilEvent;
 			if (state.loadingOlder) {
@@ -204,20 +283,25 @@ export const MessageList: Mithril.Component = {
 		}
 
 		// Silent auto-refill: at the bottom, page in anything that arrived while
-		// the view was scrolled up. Repeat per redraw until caught up.
+		// the view was scrolled up. Repeat per redraw until caught up. An empty
+		// window has no newestSeq to resume from; loadNewer reports whether it
+		// actually changed the window so its completion never loops a redraw.
 		const { refStore, refSession, refKey } = state;
 		if (
 			state.pinned &&
 			win.hasNewer &&
+			win.newestSeq !== undefined &&
 			!state.loadingNewer &&
 			refStore !== undefined &&
 			refSession !== undefined &&
 			refKey !== undefined
 		) {
 			state.loadingNewer = true;
-			void loadNewer(refStore, refSession, refKey).then(() => {
+			void loadNewer(refStore, refSession, refKey).then((changed) => {
 				state.loadingNewer = false;
-				request();
+				if (changed) {
+					request();
+				}
 			});
 		}
 	},
@@ -248,7 +332,10 @@ export const MessageList: Mithril.Component = {
 			state.ackShown = false;
 			state.deferred = false;
 			state.rowsWin = undefined;
+			state.rowsRev = undefined;
+			state.rowsCharactersRev = undefined;
 			state.rows = [];
+			state.rowCache.reset();
 			if (session !== null && key !== undefined) {
 				view.msgPinned[convScopeKey(session, key)] = true;
 			}
@@ -262,12 +349,16 @@ export const MessageList: Mithril.Component = {
 			state.deferred = false;
 		}
 
-		// Rebuild row vnodes only when the window actually changed. A large
-		// window that is already present on the acknowledgement frame is withheld
-		// for one frame so the shell (sidebar highlight, header, roster) paints
+		// Reconcile row vnodes only when the window actually changed or presence
+		// changed a speaker's gender. A large window already present on the
+		// acknowledgement frame is withheld for one frame so the shell paints
 		// before the rows; deferFrame then triggers the build a frame later.
-		if (win !== undefined && rowsStale(state.rowsWin, state.rowsRev, win)) {
-			if (shouldDeferRows(state.ackShown, win.items.length)) {
+		const windowStale =
+			win !== undefined && rowsStale(state.rowsWin, state.rowsRev, win);
+		const genderStale =
+			win !== undefined && state.rowsCharactersRev !== store.charactersRev;
+		if (win !== undefined && (windowStale || genderStale)) {
+			if (windowStale && shouldDeferRows(state.ackShown, win.items.length)) {
 				state.ackShown = true;
 				state.deferred = true;
 				state.deferTimer = deferFrame(() => {
@@ -279,12 +370,10 @@ export const MessageList: Mithril.Component = {
 				state.deferred = false;
 				state.rowsWin = win;
 				state.rowsRev = win.rev;
-				state.rows = win.items.map((e: Entry) =>
-					m(MessageRow, {
-						key: e.id,
-						entry: e,
-						gender: store.characters[e.speaker]?.gender,
-					}),
+				state.rowsCharactersRev = store.charactersRev;
+				state.rows = state.rowCache.sync(
+					win.items,
+					(speaker) => store.characters[speaker]?.gender,
 				);
 			}
 		}
@@ -358,7 +447,11 @@ interface ListState {
 	/** rows memo: rebuilt only when rowsWin/rowsRev no longer match. */
 	rowsWin?: EntryWindow;
 	rowsRev?: number;
-	rows: Mithril.Vnode<{ entry: Entry }, {}>[];
+	/** rowsCharactersRev is the charactersRev rows were reconciled for. */
+	rowsCharactersRev?: number;
+	/** rowCache reconciles row vnodes per entry instead of rebuilding all rows. */
+	rowCache: MessageRowCache;
+	rows: Mithril.Vnode<MessageRowAttrs, {}>[];
 	/** ackShown is true once this mount has painted a frame without the heavy
 	 * rows: a loading placeholder, or a deliberate one-frame deferral. */
 	ackShown: boolean;

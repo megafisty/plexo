@@ -4,9 +4,13 @@
 import m from "../../mithril.js";
 import type * as Mithril from "mithril";
 import { useActions, useDispatch, useStore, useView } from "../../context.js";
+import { memo, memoInit, request, type Memo } from "../../render.js";
+import { isChannelKind } from "../../lib/conversations.js";
 import { closeSession, clickHandlers } from "../../store/commands.js";
+import { subscribe } from "../../store/events.js";
+import { syncTabInterest } from "../../store/interest.js";
 import { addTab, removeTab, MAX_TABS, closeModal, closePopout, dismissToast, toggleModal, type CommandPalette, type Modal, type Tab } from "../../store/state.js";
-import { sessionSeverity } from "../../store/unread.js";
+import { sessionSeverity, type Severity } from "../../store/unread.js";
 import { FriendsMenu } from "../presence/menus.js";
 import { CharacterPicker } from "./picker.js";
 import { SessionView } from "./session.js";
@@ -75,8 +79,17 @@ interface SessionTabAttrs {
 	active: boolean;
 }
 
-const SessionTab: Mithril.Component<SessionTabAttrs> = {
-	view: ({ attrs }) => {
+interface SessionTabState {
+	severity: Memo<Severity>;
+}
+
+const SessionTab: Mithril.Component<SessionTabAttrs, SessionTabState> = {
+	oninit: (vnode) => {
+		(vnode.state as SessionTabState).severity = memoInit<Severity>();
+	},
+	view: (vnode) => {
+		const { attrs } = vnode;
+		const tabState = vnode.state as SessionTabState;
 		const store = useStore();
 		const view = useView();
 		const actions = useActions();
@@ -86,8 +99,13 @@ const SessionTab: Mithril.Component<SessionTabAttrs> = {
 		// A background session still receives summary events and keeps its
 		// unread/highlight flags. The tab shows only elevated traffic (an unread DM
 		// or a highlight); plain channel unread stays in the sidebar to keep the tab
-		// strip quiet.
-		const severity = name !== null ? sessionSeverity(store, name) : "none";
+		// strip quiet. Memoized against the session's narrow unread revision so an
+		// unrelated redraw does not rescan every conversation of the session.
+		const severity = memo(
+			tabState.severity,
+			[name, name === null ? 0 : (store.unreadRevBySession[name] ?? 0)],
+			() => (name !== null ? sessionSeverity(store, name) : "none"),
+		);
 		const showBadge = severity === "elevated";
 		// The button carries the per-character F-Chat state as a class; elevated
 		// traffic keeps the only dot. The top bar's dot is the core<->UI socket, a
@@ -283,8 +301,107 @@ function renderPalette(palette: CommandPalette): Mithril.Children {
 	});
 }
 
-export const Chatspace: Mithril.Component = {
-	view: () => {
+interface ChatspaceState {
+	/** liveNames are the characters whose presence is rendered right now. */
+	liveNames: Set<string>;
+	/** live is the memoized liveNames set against its input references. */
+	live: Memo<Set<string>>;
+	unsubscribe?: () => void;
+}
+
+/** liveInputs returns the references whose change can alter the live presence
+ * set. Kept cheap: only iterating members/friends happens in buildLiveNames,
+ * and only when one of these inputs actually changes. */
+function liveInputs(store: ReturnType<typeof useStore>, view: ReturnType<typeof useView>): unknown[] {
+	const session = view.activeSession;
+	const key = session === null ? undefined : view.activeConv[session];
+	const conv =
+		session === null || key === undefined
+			? undefined
+			: store.conversations[session]?.[key];
+	const menu = view.characterMenu;
+	const menuActive =
+		menu !== null && session !== null && menu.session === session;
+	const friendsOpen = view.popout === "friends" && session !== null;
+	return [
+		view.settingsOpen,
+		session,
+		key,
+		conv,
+		conv?.members,
+		friendsOpen,
+		friendsOpen ? store.friends : null,
+		friendsOpen ? store.bookmarks : null,
+		menuActive ? menu.name : null,
+	];
+}
+
+/** buildLiveNames collapses the live presence surfaces to one name set:
+ * active DM partner / channel members / self, friends while the popout is
+ * open, and the open character menu's target. Modals and palettes are static. */
+function buildLiveNames(store: ReturnType<typeof useStore>, view: ReturnType<typeof useView>): Set<string> {
+	const names = new Set<string>();
+	const session = view.activeSession;
+	if (friendsOpen(view)) {
+		for (const contact of store.friends) {
+			names.add(contact.name);
+		}
+		for (const contact of store.bookmarks) {
+			names.add(contact.name);
+		}
+	}
+	const menu = view.characterMenu;
+	if (menu !== null && session !== null && menu.session === session) {
+		names.add(menu.name);
+	}
+	if (view.settingsOpen || session === null) {
+		return names;
+	}
+	// Sidebar self presence is rendered on the workspace.
+	names.add(session);
+	const key = view.activeConv[session];
+	const conv =
+		key === undefined ? undefined : store.conversations[session]?.[key];
+	if (conv === undefined) {
+		return names;
+	}
+	if (conv.conv.kind === "dm") {
+		names.add(conv.conv.id);
+	} else if (isChannelKind(conv.conv.kind)) {
+		for (const name of conv.members ?? []) {
+			names.add(name);
+		}
+	}
+	return names;
+}
+
+function friendsOpen(view: ReturnType<typeof useView>): boolean {
+	return view.popout === "friends" && view.activeSession !== null;
+}
+
+export const Chatspace: Mithril.Component<{}, ChatspaceState> = {
+	oninit: (vnode) => {
+		const state = vnode.state as ChatspaceState;
+		const store = useStore();
+		state.liveNames = new Set();
+		state.live = memoInit<Set<string>>();
+		state.unsubscribe = subscribe(store, (ev) => {
+			if (ev.kind === "presence") {
+				if (state.liveNames.has(ev.name)) {
+					request();
+				}
+				return;
+			}
+			// applyTyping only emits for the active session tab's active
+			// conversation, so any typing event is for a rendered pane.
+			request();
+		});
+	},
+	onremove: (vnode) => {
+		(vnode.state as ChatspaceState).unsubscribe?.();
+	},
+	view: (vnode) => {
+		const state = vnode.state as ChatspaceState;
 		const store = useStore();
 		const view = useView();
 		const dispatch = useDispatch();
@@ -298,6 +415,14 @@ export const Chatspace: Mithril.Component = {
 		) {
 			view.activeTab = view.tabs[view.tabs.length - 1]?.id ?? addTab(view);
 		}
+		// Keep interest aligned with the active session tab: hidden tabs stay at
+		// summary interest and the active tab's selected conversation gets full.
+		syncTabInterest(store, view, dispatch);
+		// One workspace-level subscription tracks presence for the handful of
+		// live surfaces instead of each leaf component subscribing separately.
+		state.liveNames = memo(state.live, liveInputs(store, view), () =>
+			buildLiveNames(store, view),
+		);
 		const tab = view.tabs.find((t) => t.id === view.activeTab) ?? null;
 
 		return m(

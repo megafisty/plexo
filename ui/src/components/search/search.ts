@@ -68,7 +68,11 @@ export const SearchDialog: Mithril.Component = {
 		// the latest set.
 		const view = useView();
 		if (view.activeSession !== null) {
-			void recallSearch(useStore(), view.activeSession).then(request);
+			void recallSearch(useStore(), view.activeSession).then((changed) => {
+				if (changed) {
+					request();
+				}
+			});
 		}
 	},
 	view: (vnode) => {
@@ -142,7 +146,11 @@ export const SearchDialog: Mithril.Component = {
 						variant: "secondary",
 						title: "Reload the latest results from the core's cache",
 						onclick: () => {
-							void recallSearch(store, session).then(request);
+							void recallSearch(store, session).then((changed) => {
+								if (changed) {
+									request();
+								}
+							});
 						},
 					}),
 					m("span.dialog-spacer"),

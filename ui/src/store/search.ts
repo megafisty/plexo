@@ -24,31 +24,30 @@ export function applySearchResults(
 	store: Store,
 	session: string,
 	payload: SearchPayload,
-): void {
+): boolean {
 	if (payload.revision < (store.searchRevision[session] ?? 0)) {
-		return;
+		return false;
 	}
 	if (!sessionAlive(store, session)) {
-		return; // session closed while the pull was in flight
+		return false; // session closed while the pull was in flight
 	}
 	store.search[session] = payload.characters ?? [];
 	store.searchRevision[session] = payload.revision;
+	return true;
 }
 
 /** recallSearch pulls a session's cached FKS result set and applies it. It is
  * safe to call at any time: an unknown session, a dropped request, or an
- * offline core leaves the store unchanged. */
+ * offline core leaves the store unchanged. Resolves whether rows were applied. */
 export async function recallSearch(
 	store: Store,
 	session: string,
-): Promise<void> {
+): Promise<boolean> {
 	let payload: SearchPayload | null = null;
 	try {
 		payload = await fetchSearchResults(session);
 	} catch {
-		return;
+		return false;
 	}
-	if (payload !== null) {
-		applySearchResults(store, session, payload);
-	}
+	return payload !== null ? applySearchResults(store, session, payload) : false;
 }

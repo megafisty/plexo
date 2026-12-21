@@ -9,8 +9,9 @@ import { OPS, convKey, parseConvKey, type Interest, type MemberInfo, type Warpma
 import type { Conversation, EntryWindow, Store } from "./state.js";
 import { isConvFocused } from "./unread.js";
 import { forget } from "./typing.js";
-import { closeModal, draftKey, INVITES_KEY, openModal, pushToast, removeTab, sessionAlive, type View, applyPresence } from "./state.js";
-import { ensureWindow, mergeHistory, refreshBounds, toEntry } from "./window.js";
+import { bumpConversationsRev, bumpUnreadRev, closeModal, draftKey, INVITES_KEY, openModal, pushToast, removeTab, sessionAlive, type View, applyPresence } from "./state.js";
+import { releaseConvInterest } from "./interest.js";
+import { ensureWindow, mergeHistory, refreshBounds, retainWindow, toEntry, windowSince } from "./window.js";
 // Command helpers: the one place that combines store reads, view mutations,
 // and dispatches for a user intent. Containers call these; presentational
 // components never do.
@@ -25,6 +26,7 @@ export async function closeSession(
 	const err = await actions.logoutCharacter(session);
 	if (err !== null) {
 		pushToast(view, `Logout failed: ${err}`);
+		request();
 		return;
 	}
 	delete store.sessions[session];
@@ -45,48 +47,15 @@ export async function closeSession(
 	if (view.modal?.kind === "search" && view.activeSession === session) {
 		closeModal(view);
 	}
-	store.conversationsRev++;
+	bumpConversationsRev(store, session);
+	// Closing a session can remove its last elevated conversation; bump the
+	// unread revision so the document-title marker recomputes.
+	bumpUnreadRev(store, session);
 	const tab = view.tabs.find((t) => t.session === session);
 	if (tab !== undefined) {
 		removeTab(view, tab.id);
 	}
-}
-
-// MAX_RETAINED_WINDOWS bounds how many released timelines a session parks for
-// a delta re-entry. Six covers ordinary A/B switching and recent history
-// without letting a heavily-visited session hoard windows.
-const MAX_RETAINED_WINDOWS = 6;
-
-/** retainWindow marks a conversation's retained window most-recently-used and
- * evicts the least-recently-used beyond the cap. The evicted conversation
- * simply re-materializes in full next time. */
-function retainWindow(
-	store: Store,
-	view: View,
-	session: string,
-	key: string,
-): void {
-	const list = (view.windowLru[session] ?? []).filter((k) => k !== key);
-	list.push(key);
-	while (list.length > MAX_RETAINED_WINDOWS) {
-		const evicted = list.shift();
-		if (evicted === undefined) {
-			break;
-		}
-		delete store.entries[session]?.[evicted];
-	}
-	view.windowLru[session] = list;
-}
-
-/** windowSince returns the highest conv_seq a retained window can resume from,
- * so the core can send a delta instead of a full window. A window that dropped
- * newer entries while scrolled up reports its newest retained seq, which makes
- * the delta refill the dropped span too. */
-function windowSince(win: EntryWindow | undefined): number | undefined {
-	if (win === undefined) {
-		return undefined;
-	}
-	return win.newestSeq ?? win.liveSeq;
+	request();
 }
 
 /** activateConv selects a conversation, releases full interest in the
@@ -219,7 +188,7 @@ export function markConvRead(
 	if (conv.unread || conv.highlight) {
 		conv.unread = false;
 		conv.highlight = false;
-		store.unreadRev++;
+		bumpUnreadRev(store, session);
 	}
 }
 
@@ -230,37 +199,7 @@ function releaseConv(
 	session: string,
 	key: string,
 ): void {
-	// The invites pane is client-only and dispatches no interest.
-	if (key === INVITES_KEY) {
-		return;
-	}
-	// A warp pane dispatched no interest and its window is HTTP-seeded; keep it
-	// so returning to the pane reuses the window instead of refetching.
-	if (parseConvKey(key).kind === "warp") {
-		return;
-	}
-	dispatch({
-		op: OPS.setInterest,
-		session,
-		conv: parseConvKey(key),
-		level: "summary" satisfies Interest,
-	});
-	// Keep the timeline and downgrade only interest: re-entry can then ask the
-	// core for a delta over the messages that arrived while away. The retained
-	// window is bounded by retainWindow.
-	const win = store.entries[session]?.[key];
-	const conv = store.conversations[session]?.[key];
-	if (conv !== undefined) {
-		conv.materialized = win !== undefined;
-		conv.interestAsked = false;
-		// Typing is gated to full interest, so no off event arrives while the
-		// conversation is released; drop the state rather than show it stale on
-		// return. A still-typing partner re-signals on their next transition.
-		conv.typing = {};
-	}
-	if (win !== undefined) {
-		retainWindow(store, view, session, key);
-	}
+	releaseConvInterest(store, view, dispatch, session, key);
 }
 
 /** sendDraft sends the composer draft for the active conversation and creates
@@ -371,11 +310,11 @@ export async function loadNewer(
 	store: Store,
 	session: string,
 	key: string,
-): Promise<void> {
+): Promise<boolean> {
 	const conv = parseConvKey(key);
 	const win: EntryWindow | undefined = store.entries[session]?.[key];
 	if (win === undefined || win.newestSeq === undefined || !win.hasNewer) {
-		return;
+		return false;
 	}
 	const history = await fetchHistory({
 		session,
@@ -385,11 +324,11 @@ export async function loadNewer(
 		limit: PAGE,
 	});
 	if (history === null) {
-		return;
+		return false;
 	}
 	const current = store.entries[session]?.[key];
 	if (current === undefined) {
-		return; // evicted while paging
+		return false; // evicted while paging
 	}
 	// At the bottom: keep the newest end if the window overflows. If the page
 	// added nothing (empty or fully duplicate), we have reached the edge.
@@ -401,6 +340,7 @@ export async function loadNewer(
 	if (!added) {
 		current.hasNewer = false;
 	}
+	return added;
 }
 
 /** dismissConv closes the active conversation's pane. A channel or room is left
@@ -422,7 +362,7 @@ export function dismissConv(
 	if (conv.conv.kind === "warp") {
 		delete store.conversations[session]?.[key];
 		delete store.entries[session]?.[key];
-		store.conversationsRev++;
+		bumpConversationsRev(store, session);
 		if (view.activeConv[session] === key) {
 			delete view.activeConv[session];
 		}
@@ -442,7 +382,10 @@ export function dismissConv(
 	// already moved on; the late event re-deletes harmlessly.
 	delete store.conversations[session]?.[key];
 	delete store.entries[session]?.[key];
-	store.conversationsRev++;
+	bumpConversationsRev(store, session);
+	if (conv.unread || conv.highlight) {
+		bumpUnreadRev(store, session);
+	}
 	if (view.activeConv[session] === key) {
 		delete view.activeConv[session];
 	}
@@ -470,7 +413,10 @@ function closeDm(
 	dispatch({ op: OPS.setTracked, session, conv: conv.conv, tracked: false });
 	delete store.conversations[session]?.[key];
 	delete store.entries[session]?.[key];
-	store.conversationsRev++;
+	bumpConversationsRev(store, session);
+	if (conv.unread || conv.highlight) {
+		bumpUnreadRev(store, session);
+	}
 	if (view.activeConv[session] === key) {
 		delete view.activeConv[session];
 	}
@@ -647,7 +593,7 @@ function closeWarpPane(
 	}
 	delete store.conversations[session]?.[key];
 	delete store.entries[session]?.[key];
-	store.conversationsRev++;
+	bumpConversationsRev(store, session);
 	if (view.activeConv[session] === key) {
 		delete view.activeConv[session];
 	}
@@ -687,11 +633,11 @@ export function openWarpmark(
 			typing: {},
 			materialized: true,
 		};
-		store.conversationsRev++;
+		bumpConversationsRev(store, session);
 	} else if (existing.title !== title) {
 		// A label edited since the pane was created re-titles it.
 		existing.title = title;
-		store.conversationsRev++;
+		bumpConversationsRev(store, session);
 	}
 	activateConv(store, view, dispatch, session, key);
 }
@@ -865,6 +811,7 @@ function sessionClick(
 				delete view.pendingConv[session];
 			}
 			pushToast(view, `Could not open ${id}: ${err}`);
+			request();
 		}
 	});
 	return true;
@@ -1032,7 +979,6 @@ export async function refetchCharacterPresence(
 		},
 		true,
 	);
-	request();
 }
 
 /** PresenceRefetchState is the per-mount bookkeeping a component keeps so it

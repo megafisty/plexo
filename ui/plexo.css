@@ -1056,6 +1056,19 @@ button:focus {
 	 * Composer.ts) cannot cascade work into the whole timeline. Progressive;
 	 * older engines ignore it. */
 	contain: layout paint;
+	/* Skip layout/paint of rows far outside the viewport; `auto` remembers the
+	 * real height of rows rendered before and the fallback estimate covers the
+	 * rest. Progressive: older engines ignore it. */
+	content-visibility: auto;
+	contain-intrinsic-size: 0 3rem;
+	contain-intrinsic-size: auto 0 3rem;
+}
+
+/* Keep the newest rows rendered so the pinned live edge and the initial
+ * jump-to-bottom never depend on estimated row heights. Older rows are the
+ * ones that scroll off and benefit from content-visibility. */
+.message-list > .msg:nth-last-child(-n+40) {
+	content-visibility: visible;
 }
 
 .msg:hover {

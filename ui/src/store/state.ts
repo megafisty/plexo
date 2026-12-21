@@ -4,6 +4,7 @@
 
 import type { AccountState, AdsStatus, ChannelsPayload, ConvRef, MemberInfo, PresencePayload, RoomRole, SessionSnapshot, Warpmark } from "../transport/protocol.js";
 import { convKey } from "../transport/protocol.js";
+import { emit, type StoreListener } from "./events.js";
 import { devicePrefs, saveDevicePrefs } from "./persist.js";
 
 /** INVITES_KEY is the client-only sentinel key for a session's pending room
@@ -184,8 +185,17 @@ export interface Store {
 	/** conversationsRev bumps when the conversation set or a title changes;
 	 * views memoize built vnodes against it. */
 	conversationsRev: number;
+	/** conversationsRevBySession narrows the sidebar's rebuild cache to the
+	 * session whose conversation set/title changed. */
+	conversationsRevBySession: Record<string, number>;
 	/** unreadRev bumps when any conversation's unread/highlight flag changes. */
 	unreadRev: number;
+	/** unreadRevBySession narrows session-tab severity memoization to the
+	 * session whose unread/highlight state changed. */
+	unreadRevBySession: Record<string, number>;
+	/** listeners receive fine-grained presence/typing events emitted by the
+	 * write path. They never schedule a render themselves. */
+	listeners: Set<StoreListener>;
 }
 
 /** WINDOW caps a conversation's retained timeline: one contiguous slice around
@@ -212,15 +222,35 @@ export function createStore(): Store {
 		warpmarks: {},
 		warpmarksRev: 0,
 		conversationsRev: 0,
+		conversationsRevBySession: {},
 		unreadRev: 0,
+		unreadRevBySession: {},
+		listeners: new Set(),
 	};
+}
+
+/** bumpConversationsRev bumps the global conversation revision and, when a
+ * session is named, that session's narrow revision for sidebar/tab caches. */
+export function bumpConversationsRev(store: Store, session?: string): void {
+	store.conversationsRev++;
+	if (session !== undefined) {
+		store.conversationsRevBySession[session] =
+			(store.conversationsRevBySession[session] ?? 0) + 1;
+	}
+}
+
+/** bumpUnreadRev records an unread/highlight flag change for one session. */
+export function bumpUnreadRev(store: Store, session: string): void {
+	store.unreadRev++;
+	store.unreadRevBySession[session] =
+		(store.unreadRevBySession[session] ?? 0) + 1;
 }
 
 export function applyPresence(
 	store: Store,
 	p: PresencePayload,
 	known: boolean,
-): void {
+): boolean {
 	// Presence arrives repeatedly (a resync, a friend presence refresh). When
 	// nothing changed, keep the existing record so reference-equality views
 	// (roster rows) do not rebuild for an identical payload.
@@ -235,8 +265,9 @@ export function applyPresence(
 		existing.online === p.online &&
 		existing.presenceKnown === known
 	) {
-		return;
+		return false;
 	}
+	const genderChanged = existing?.gender !== p.gender;
 	store.characters[p.character] = {
 		name: p.character,
 		gender: p.gender,
@@ -249,6 +280,8 @@ export function applyPresence(
 		presenceKnown: known,
 	};
 	store.charactersRev++;
+	emit(store, { kind: "presence", name: p.character, genderChanged });
+	return true;
 }
 
 // ==========================================================================

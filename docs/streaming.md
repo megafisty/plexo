@@ -76,7 +76,9 @@ The subscription is durable and separate from the socket that carries it:
   client it need not re-assert anything.
 - A new id, or a reconnect after the grace expires, starts a fresh subscription
   at the default `summary`; `hello{resumed:false}` makes the client re-assert
-  `full` for each session's active conversation.
+  `full` for the active session tab's selected conversation. Hidden tabs stay
+  at `summary` (badges/titles still stream) and re-assert `full` with their
+  retained window's `since` cursor when selected.
 
 This is why a transient blip does not reset interest, and why the client's
 re-assertion path only runs for a genuinely new subscription.

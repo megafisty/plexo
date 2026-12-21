@@ -5,6 +5,7 @@ import { provideApp, type Dispatch } from "./context.js";
 import { request } from "./render.js";
 import { installShortcuts } from "./shortcuts.js";
 import { primeAudio } from "./sound.js";
+import { applyEnvelope, applySendResult } from "./store/apply.js";
 import { markConvRead } from "./store/commands.js";
 import { resubscribeActive } from "./store/interest.js";
 import { createStore } from "./store/state.js";
@@ -70,8 +71,24 @@ function openTransport(): void {
 	if (transport !== null) {
 		return;
 	}
-	transport = connect(store, view, {
-		onResult: (cid, result) => broker.resolve(cid, result),
+	transport = connect({
+		onEnvelope: (env) => {
+			if (applyEnvelope(store, view, env)) {
+				request();
+			}
+		},
+		onResult: (cid, result) => {
+			if (
+				applySendResult(store, cid, result.accepted, result.errorMsg)
+			) {
+				request();
+			}
+			broker.resolve(cid, result);
+		},
+		onOpen: () => {
+			store.core.connection = "open";
+			request();
+		},
 		// The core keeps interest on the durable subscription for this Transport's
 		// subscribe id, and reports whether this connection resumed it. Re-assert
 		// only on a fresh subscription: a resume already has the interest, and
@@ -83,7 +100,11 @@ function openTransport(): void {
 		},
 		// A dropped socket can never deliver the ack; fail the waiters now rather
 		// than leave the dialogs that await them spinning until the timeout.
-		onClose: () => broker.abort("Connection lost."),
+		onClose: () => {
+			store.core.connection = "closed";
+			request();
+			broker.abort("Connection lost.");
+		},
 	});
 }
 

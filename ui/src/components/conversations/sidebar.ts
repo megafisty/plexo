@@ -7,7 +7,7 @@ import { memo, memoInit, type Memo } from "../../render.js";
 import { activateConv, activateInvites } from "../../store/commands.js";
 import type { Conversation } from "../../store/state.js";
 import { INVITES_KEY, openModal } from "../../store/state.js";
-import { convSeverity } from "../../store/unread.js";
+import { convSeverity, type Severity } from "../../store/unread.js";
 import { Avatar } from "../primitives/Avatar.js";
 import { Button } from "../primitives/form.js";
 import { OFFLINE_MARK, statusLabel, statusMark } from "../presence/status.js";
@@ -18,16 +18,27 @@ import { OFFLINE_MARK, statusLabel, statusMark } from "../presence/status.js";
 // visible); the sidebar lists exactly the DMs in the store. Ordering is never
 // driven by activity, so rows do not jump around as messages arrive.
 //
-// Performance: the sorted arrays are rebuilt only when the store's conversation
-// revision changes, and each block's whole <ul> vnode is memoized against
-// (session, conversationsRev, activeKey, unreadRev). An unrelated redraw — a
-// message, typing, presence — reuses the cached vnodes, so Mithril's diff
-// short-circuits on `old === new` and touches zero sidebar rows.
+// Performance: the sorted arrays are rebuilt only when the active session's
+// narrow conversation revision changes, and each block's whole <ul> vnode is
+// memoized against (session, sessionRev, activeKey, sessionUnreadRev). Row
+// vnodes are cached per conversation key, so an unread transition rebuilds only
+// the affected row and an active-row change rebuilds only the old/new active
+// rows. Presence for the session's own character arrives through the
+// workspace live-name subscription in the chatspace shell.
+
+interface CachedSidebarRow {
+	session: string | null;
+	title: string;
+	severity: Severity;
+	active: boolean;
+	kind: string;
+	vnode: Mithril.Vnode;
+}
 
 interface SidebarState {
-	/** session/conversationsRev the sorted arrays were built for. */
+	/** session/sessionRev the sorted arrays were built for. */
 	session: string | null;
-	conversationsRev: number;
+	sessionRev: number;
 	channels: Conversation[];
 	dms: Conversation[];
 	warps: Conversation[];
@@ -35,18 +46,22 @@ interface SidebarState {
 	channelsVNode: Memo<Mithril.Vnode>;
 	dmsVNode: Memo<Mithril.Vnode>;
 	warpsVNode: Memo<Mithril.Vnode>;
+	/** rows caches each conversation's <li> vnode against its rendered inputs. */
+	rows: Map<string, CachedSidebarRow>;
 }
 
 export const ConversationSidebar: Mithril.Component = {
 	oninit: (vnode) => {
 		const state = vnode.state as SidebarState;
 		state.session = null;
-		state.conversationsRev = -1;
+		state.sessionRev = -1;
 		state.channels = [];
 		state.dms = [];
+		state.warps = [];
 		state.channelsVNode = memoInit();
 		state.dmsVNode = memoInit();
 		state.warpsVNode = memoInit();
+		state.rows = new Map();
 	},
 	view: (vnode) => {
 		const state = vnode.state as SidebarState;
@@ -64,18 +79,24 @@ export const ConversationSidebar: Mithril.Component = {
 				: (store.characters[session] ?? store.sessions[session]?.self);
 		const live = session !== null && store.sessions[session]?.state === "live";
 
-		// Re-sort only when the conversation set or a title changed, or the
-		// session switched (the revision counter is global).
-		if (
-			state.session !== session ||
-			state.conversationsRev !== store.conversationsRev
-		) {
+		// Re-sort only when the active session's conversation set/title changed, or
+		// the session switched (the per-session revision is narrow).
+		const sessionRev =
+			session === null ? 0 : (store.conversationsRevBySession[session] ?? 0);
+		if (state.session !== session || state.sessionRev !== sessionRev) {
 			state.session = session;
-			state.conversationsRev = store.conversationsRev;
+			state.sessionRev = sessionRev;
 			const { channels, dms, warps } = splitConversations(per);
 			state.channels = channels;
 			state.dms = dms;
 			state.warps = warps;
+			// Prune cached rows for conversations that are no longer present.
+			const keep = new Set(Object.keys(per ?? {}));
+			for (const key of state.rows.keys()) {
+				if (!keep.has(key)) {
+					state.rows.delete(key);
+				}
+			}
 		}
 		const activeKey = session === null ? undefined : view.activeConv[session];
 		const invites =
@@ -89,14 +110,28 @@ export const ConversationSidebar: Mithril.Component = {
 			m(
 				"ul.conversation-list",
 				items.map((conv) => {
+					const title = convTitle(conv);
 					const severity = convSeverity(conv);
-					return m(
+					const active = conv.key === activeKey;
+					const kind = conv.conv.kind;
+					const cached = state.rows.get(conv.key);
+					if (
+						cached !== undefined &&
+						cached.session === session &&
+						cached.title === title &&
+						cached.severity === severity &&
+						cached.active === active &&
+						cached.kind === kind
+					) {
+						return cached.vnode;
+					}
+					const vnode = m(
 						"li",
 						{ key: conv.key },
 						m(
 							"button.conversation-item",
 							{
-								class: conv.key === activeKey ? "is-active" : "",
+								class: active ? "is-active" : "",
 								type: "button",
 								onclick: () => {
 									if (session !== null) {
@@ -107,10 +142,10 @@ export const ConversationSidebar: Mithril.Component = {
 							[
 								m(
 									"span.conv-kind",
-									{ title: conv.conv.kind },
-									kindGlyph(conv.conv.kind),
+									{ title: kind },
+									kindGlyph(kind),
 								),
-								m("span.conv-title", convTitle(conv)),
+								m("span.conv-title", title),
 								severity !== "none"
 									? m(
 											severity === "elevated"
@@ -127,10 +162,21 @@ export const ConversationSidebar: Mithril.Component = {
 							],
 						),
 					);
+					state.rows.set(conv.key, {
+						session,
+						title,
+						severity,
+						active,
+						kind,
+						vnode,
+					});
+					return vnode;
 				}),
 			);
 
-		const keys = [session, store.conversationsRev, activeKey, store.unreadRev];
+		const sessionUnreadRev =
+			session === null ? 0 : (store.unreadRevBySession[session] ?? 0);
+		const keys = [session, sessionRev, activeKey, sessionUnreadRev];
 		const channelsVNode = memo(state.channelsVNode, keys, () =>
 			list(state.channels),
 		);

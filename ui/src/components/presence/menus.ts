@@ -4,7 +4,7 @@
 import m from "../../mithril.js";
 import type * as Mithril from "mithril";
 import { useActions, useDispatch, useStore, useView } from "../../context.js";
-import { memo, memoInit, type Memo } from "../../render.js";
+import { memo, memoInit, request, type Memo } from "../../render.js";
 import { genderClass, profileURL } from "../../lib/characters.js";
 import { isBookmarked, unionFriends } from "../../lib/friends.js";
 import { useEscape, type EscapeState } from "../primitives/dialog.js";
@@ -87,6 +87,7 @@ export const CharacterMenu: Mithril.Component<{}, CharacterMenuState> = {
 								view,
 								error !== null ? error : memberActionNotice(action, target),
 							);
+							request();
 						},
 					)
 				: null;
@@ -341,8 +342,8 @@ const FriendsPopout: Mithril.Component<FriendsPopoutAttrs> = {
 		const sorted = memo(state.sorted, [friends], () =>
 			friends.map((f) => f.name).sort((a, b) => a.localeCompare(b)),
 		);
-		// Read online status live; presence is coalesced upstream, so this does
-		// not run per presence event.
+		// Read online status live; the workspace live-name subscription redraws
+		// the popout only for contacts while it is open.
 		const contacts: string[] = [];
 		for (const name of sorted) {
 			if (store.characters[name]?.online === true) {

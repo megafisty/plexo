@@ -230,12 +230,15 @@ client only receives what it renders.
   tell a genuinely empty open-room list from one not yet fetched and derive a
   room's published state (present ⇒ public, absent ⇒ private) without ever
   defaulting an unknown room to private.
-- **Release / reconnect**: dropping a timeline downgrades interest to `summary`
-  but keeps the window (bounded, least-recently-used), so re-selecting asks for
-  a delta over the missed entries. Interest lives on the durable subscription
-  keyed by the subscribe id, so a socket blip reattaches with interest intact;
-  only a fresh subscription (`hello{resumed:false}`) re-asserts `full` for each
-  session's active conversation (`resubscribeActive`).
+- **Release / reconnect**: dropping a timeline, or hiding its session tab,
+  downgrades interest to `summary` but keeps the window (bounded,
+  least-recently-used), so re-selecting asks for a delta over the missed
+  entries. Only the active tab's selected conversation holds `full` interest.
+  Interest lives on the durable subscription keyed by the subscribe id, so a
+  socket blip reattaches with interest intact; only a fresh subscription
+  (`hello{resumed:false}`) re-asserts `full` for the active tab's active
+  conversation (`resubscribeActive`), while hidden tabs are ensured at
+  `summary` by the chatspace.
 
 ## Command catalog
 
