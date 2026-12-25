@@ -1,9 +1,5 @@
 # Plexo for F-Chat
 
-**DEV WARNING!** This is plenty usable (it's my daily driver), but it's still
-in development! The database format might change! Your logs might mysteriously
-vanish! Use with caution.
-
 **What is this?**
 
 Plexo is an F-Chat client, local multiplexer and performance booster. You run
